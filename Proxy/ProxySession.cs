@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.IO.Pipelines;
 using System.Net.Sockets;
 using System.Threading.Channels;
 using PgProxyNet.Cache;
@@ -13,9 +12,10 @@ namespace PgProxyNet.Proxy;
 /// Handles a single client↔upstream PostgreSQL session.
 ///
 /// Performance design:
-///  • Backend→client: pure raw byte relay — no inspection, no copies beyond the socket buffer.
-///  • Client→backend: bytes forwarded to upstream immediately via Pipelines.
-///    SQL strings extracted from the wire are enqueued into a bounded Channel and processed
+///  • Both directions use a single direct read→write loop per direction (no Pipe overhead).
+///  • No FlushAsync calls — TCP sockets flush immediately on WriteAsync; NetworkStream.FlushAsync
+///    is a no-op that only pays async state-machine cost.
+///  • SQL strings extracted from the wire are enqueued into a bounded Channel and processed
 ///    by a dedicated background consumer — the hot relay loop is never stalled by parsing.
 /// </summary>
 public sealed class ProxySession
@@ -28,7 +28,7 @@ public sealed class ProxySession
 
     private const int RelayBufferSize = 64 * 1024;
 
-    // Bounded channel: if the consumer falls behind, Drop oldest rather than blocking the relay.
+    // Bounded channel: DropOldest keeps the relay loop non-blocking if the consumer lags.
     private static readonly BoundedChannelOptions ChannelOpts = new(capacity: 512)
     {
         FullMode = BoundedChannelFullMode.DropOldest,
@@ -57,7 +57,6 @@ public sealed class ProxySession
         var clientStream = _client.GetStream();
         var upstreamStream = _upstream.GetStream();
 
-        // Channel carries SQL strings from the relay loop to the cache consumer.
         var sqlChannel = Channel.CreateBounded<string>(ChannelOpts);
 
         var clientToUpstream = RelayClientToUpstreamAsync(clientStream, upstreamStream, sqlChannel.Writer, cts.Token);
@@ -82,76 +81,61 @@ public sealed class ProxySession
         }
     }
 
-    // ─── Client → Upstream ───────────────────────────────────────────────────
+    // ─── Client → Upstream (inspect + relay) ─────────────────────────────────
 
     private async Task RelayClientToUpstreamAsync(
-        NetworkStream clientStream,
-        NetworkStream upstreamStream,
-        ChannelWriter<string> sqlWriter,
-        CancellationToken ct)
-    {
-        var pipe = new Pipe(new PipeOptions(minimumSegmentSize: RelayBufferSize));
-
-        var fill = FillPipeFromStreamAsync(clientStream, pipe.Writer, ct);
-        var drain = DrainPipeToStreamAsync(pipe.Reader, upstreamStream, sqlWriter, ct);
-
-        await Task.WhenAll(fill, drain).ConfigureAwait(false);
-        sqlWriter.TryComplete();
-    }
-
-    private static async Task FillPipeFromStreamAsync(
         NetworkStream source,
-        PipeWriter writer,
-        CancellationToken ct)
-    {
-        while (true)
-        {
-            var memory = writer.GetMemory(RelayBufferSize);
-            int read = await source.ReadAsync(memory, ct).ConfigureAwait(false);
-            if (read == 0) break;
-
-            writer.Advance(read);
-            var flush = await writer.FlushAsync(ct).ConfigureAwait(false);
-            if (flush.IsCompleted) break;
-        }
-        await writer.CompleteAsync().ConfigureAwait(false);
-    }
-
-    private async Task DrainPipeToStreamAsync(
-        PipeReader reader,
         NetworkStream dest,
         ChannelWriter<string> sqlWriter,
         CancellationToken ct)
     {
-        while (true)
+        byte[] buf = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
+        try
         {
-            var result = await reader.ReadAsync(ct).ConfigureAwait(false);
-            var buffer = result.Buffer;
-
-            if (!buffer.IsEmpty)
+            int read;
+            while ((read = await source.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
             {
-                // Extract SQL strings from the wire protocol — this is just byte scanning,
-                // no parsing. Then forward bytes immediately, enqueue SQL strings for
-                // async processing. Neither operation blocks on each other.
-                var sqlStatements = PgMessageReader.ExtractSqlStatements(buffer);
+                // Extract SQL strings from the raw bytes (cheap byte scan, no parsing).
+                // Must happen before WriteAsync so the span is still valid.
+                var sqlStatements = PgMessageReader.ExtractSqlStatements(buf, read);
 
-                // Forward bytes first — upstream gets the data with zero added latency.
-                foreach (var segment in buffer)
-                    await dest.WriteAsync(segment, ct).ConfigureAwait(false);
-                await dest.FlushAsync(ct).ConfigureAwait(false);
+                // Forward bytes to upstream immediately — no intermediate copy, no Flush needed.
+                await dest.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
 
-                // Enqueue SQL for background parsing — non-blocking (DropOldest if full).
-                foreach (var sql in sqlStatements)
-                    sqlWriter.TryWrite(sql);
+                // Enqueue SQL strings for background cache processing (non-blocking).
+                if (sqlStatements is not null)
+                    foreach (var sql in sqlStatements)
+                        sqlWriter.TryWrite(sql);
             }
-
-            reader.AdvanceTo(buffer.End);
-            if (result.IsCompleted) break;
         }
-        await reader.CompleteAsync().ConfigureAwait(false);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            sqlWriter.TryComplete();
+        }
     }
 
-    // ─── Cache consumer (runs on its own task, never touches the relay path) ─
+    // ─── Backend → Client (pure relay) ───────────────────────────────────────
+
+    private static async Task RelayRawAsync(
+        NetworkStream source,
+        NetworkStream dest,
+        CancellationToken ct)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
+        try
+        {
+            int read;
+            while ((read = await source.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+                await dest.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    // ─── Cache consumer ───────────────────────────────────────────────────────
 
     private async Task CacheConsumerAsync(ChannelReader<string> sqlReader, CancellationToken ct)
     {
@@ -167,29 +151,6 @@ public sealed class ProxySession
             {
                 _logger.LogDebug(ex, "SQL cache analysis error (non-fatal)");
             }
-        }
-    }
-
-    // ─── Backend → Client (pure relay) ───────────────────────────────────────
-
-    private static async Task RelayRawAsync(
-        NetworkStream source,
-        NetworkStream dest,
-        CancellationToken ct)
-    {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
-        try
-        {
-            int read;
-            while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
-            {
-                await dest.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                await dest.FlushAsync(ct).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

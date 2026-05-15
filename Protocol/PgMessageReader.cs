@@ -1,141 +1,94 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Text;
 
 namespace PgProxyNet.Protocol;
 
 /// <summary>
-/// Reads PostgreSQL frontend wire-protocol messages from a buffer.
-/// Stateless — each call processes whatever is available in the buffer.
+/// Scans a raw PostgreSQL frontend wire-protocol buffer for Query ('Q') and Parse ('P')
+/// messages and extracts the SQL strings inside them.
+///
+/// Works directly on <see cref="Span{T}"/> — zero heap allocations except for the
+/// returned SQL strings themselves (and only when a write keyword is present).
 /// </summary>
 public static class PgMessageReader
 {
-    // The startup message has no leading byte-type prefix; all subsequent messages do.
-    // We detect SQL only in Query ('Q') and Parse ('P') messages.
+    // SIMD-accelerated search for any byte that could begin INSERT or UPDATE.
+    // SearchValues is allocated once and reused; IndexOfAny(SearchValues) uses AVX2/SSE on x64.
+    private static readonly SearchValues<byte> WriteKeywordBytes =
+        SearchValues.Create([(byte)'I', (byte)'i', (byte)'U', (byte)'u']);
 
     /// <summary>
-    /// Scans <paramref name="buffer"/> for complete frontend messages, extracts any
-    /// SQL strings found in Query and Parse messages, and returns them.
-    /// The buffer is NOT consumed — the caller is responsible for forwarding/flushing.
+    /// Scans <paramref name="buf"/>[0..<paramref name="length"/>] for Q/P messages and
+    /// returns any SQL strings that contain a write keyword, or <c>null</c> if none found.
+    /// Returning null avoids allocating a <see cref="List{T}"/> on the (common) empty path.
     /// </summary>
-    public static List<string> ExtractSqlStatements(ReadOnlySequence<byte> buffer)
+    public static List<string>? ExtractSqlStatements(byte[] buf, int length)
     {
-        var results = new List<string>();
-        var reader = new SequenceReader<byte>(buffer);
+        var span = buf.AsSpan(0, length);
 
-        while (reader.Remaining >= 5) // 1 type + 4 length
+        // Buffer-level pre-check: if there is no 'I', 'i', 'U', or 'u' byte anywhere in
+        // the buffer there can be no INSERT/UPDATE — skip all message parsing entirely.
+        // IndexOfAny(SearchValues) uses SIMD on x64 and is extremely fast.
+        if (span.IndexOfAny(WriteKeywordBytes) < 0)
+            return null;
+
+        List<string>? results = null;
+        int pos = 0;
+
+        while (pos + 5 <= length) // 1 type byte + 4 length bytes minimum
         {
-            // Peek at message type
-            if (!reader.TryPeek(out byte msgTypeByte))
-                break;
+            byte msgType = span[pos];
 
-            // Startup/SSL messages are large and lack a type byte — stop if unknown type
-            if (!IsKnownFrontendMessage(msgTypeByte))
-                break;
+            if (!IsKnownFrontendMessage(msgType))
+                break; // startup / SSL negotiation — stop scanning
 
-            // Read type byte
-            reader.Advance(1);
+            // Big-endian length field (includes itself, excludes type byte)
+            int msgLen = (span[pos + 1] << 24) | (span[pos + 2] << 16) |
+                         (span[pos + 3] << 8)  |  span[pos + 4];
+            int bodyLen = msgLen - 4;
 
-            // Read 4-byte big-endian length (includes itself but NOT the type byte)
-            if (reader.Remaining < 4)
+            if (bodyLen < 0 || pos + 5 + bodyLen > length)
+                break; // incomplete message
+
+            if (msgType is (byte)'Q' or (byte)'P')
             {
-                reader.Rewind(1);
-                break;
-            }
+                var body = span.Slice(pos + 5, bodyLen);
 
-            // Read length (4 bytes) without stackalloc in iterator
-            if (!reader.TryRead(out byte b0) ||
-                !reader.TryRead(out byte b1) ||
-                !reader.TryRead(out byte b2) ||
-                !reader.TryRead(out byte b3))
-            {
-                reader.Rewind(1);
-                break;
-            }
+                // For Parse ('P'): skip the statement name (first \0-terminated string)
+                // body layout: [name\0][sql\0][int16 nparams][param OIDs…]
+                var sqlSpan = msgType == (byte)'P' ? SkipFirstCString(body) : body;
 
-            int msgLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
-            int bodyLen = msgLen - 4; // length field includes itself
-
-            if (bodyLen < 0 || reader.Remaining < bodyLen)
-            {
-                // Incomplete message — stop
-                break;
-            }
-
-            var msgType = (PgFrontendMessageType)msgTypeByte;
-
-            if (msgType is PgFrontendMessageType.Query or PgFrontendMessageType.Parse)
-            {
-                var bodySlice = buffer.Slice(reader.Position, bodyLen);
-
-                string? sql;
-                if (msgType == PgFrontendMessageType.Query)
+                if (!sqlSpan.IsEmpty)
                 {
-                    // Query body: [sql\0]
-                    sql = ExtractNullTerminatedString(bodySlice);
-                }
-                else
-                {
-                    // Parse body: [statement-name\0][sql\0][int16 param-count][param OIDs...]
-                    // Skip the statement name (first null-terminated string), then read SQL.
-                    sql = ExtractSecondNullTerminatedString(bodySlice);
-                }
+                    // Find the null terminator of the SQL string
+                    int nullIdx = sqlSpan.IndexOf((byte)0);
+                    var sqlBytes = nullIdx >= 0 ? sqlSpan[..nullIdx] : sqlSpan;
 
-                if (!string.IsNullOrWhiteSpace(sql))
-                    results.Add(sql);
+                    if (!sqlBytes.IsEmpty &&
+                        sqlBytes.IndexOfAny(WriteKeywordBytes) >= 0)
+                    {
+                        // Only allocate the string if the write-keyword bytes are present
+                        results ??= new List<string>(2);
+                        results.Add(Encoding.UTF8.GetString(sqlBytes));
+                    }
+                }
             }
 
-            reader.Advance(bodyLen);
+            pos += 1 + 4 + bodyLen; // type + length field + body
         }
 
         return results;
     }
 
-    private static string? ExtractNullTerminatedString(ReadOnlySequence<byte> slice)
-    {
-        // Find the null terminator
-        var nullPos = slice.PositionOf((byte)0);
-        if (nullPos == null)
-            return null;
-
-        var strSlice = slice.Slice(0, nullPos.Value);
-        if (strSlice.Length == 0)
-            return null;
-
-        if (strSlice.IsSingleSegment)
-            return Encoding.UTF8.GetString(strSlice.FirstSpan);
-
-        // Multi-segment path (rare)
-        byte[] rented = ArrayPool<byte>.Shared.Rent((int)strSlice.Length);
-        try
-        {
-            strSlice.CopyTo(rented);
-            return Encoding.UTF8.GetString(rented, 0, (int)strSlice.Length);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
     /// <summary>
-    /// Skips the first null-terminated string in <paramref name="slice"/> and returns the second one.
-    /// Used for Parse messages whose body is: [name\0][sql\0][params…]
+    /// Returns the slice of <paramref name="body"/> after the first null-terminated string.
     /// </summary>
-    private static string? ExtractSecondNullTerminatedString(ReadOnlySequence<byte> slice)
+    private static ReadOnlySpan<byte> SkipFirstCString(ReadOnlySpan<byte> body)
     {
-        // Find end of the first string (statement name, usually empty → just \0)
-        var firstNull = slice.PositionOf((byte)0);
-        if (firstNull == null)
-            return null;
-
-        // Advance past the null terminator of the name
-        var afterName = slice.GetPosition(1, firstNull.Value);
-        if (slice.End.Equals(afterName))
-            return null;
-
-        var remainder = slice.Slice(afterName);
-        return ExtractNullTerminatedString(remainder);
+        int nullIdx = body.IndexOf((byte)0);
+        if (nullIdx < 0 || nullIdx + 1 >= body.Length)
+            return ReadOnlySpan<byte>.Empty;
+        return body[(nullIdx + 1)..];
     }
 
     private static bool IsKnownFrontendMessage(byte b) => b is
