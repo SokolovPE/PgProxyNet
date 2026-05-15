@@ -22,6 +22,12 @@ public sealed class PostgresSqlAnalyzer : ISqlAnalyzer
         if (string.IsNullOrWhiteSpace(sql))
             return [];
 
+        // Fast pre-filter: skip parsing entirely if the SQL contains no INSERT or UPDATE keyword.
+        // This avoids expensive parse attempts (and exception throws) for SELECT, BEGIN, SET,
+        // DEALLOCATE, system queries, etc. — the vast majority of traffic in a typical workload.
+        if (!ContainsWriteKeyword(sql))
+            return [];
+
         List<SqlWriteOperation>? results = null;
         try
         {
@@ -204,4 +210,48 @@ public sealed class PostgresSqlAnalyzer : ISqlAnalyzer
 
     private static string TruncateForLog(string sql)
         => sql.Length > 120 ? sql[..120] + "…" : sql;
+
+    /// <summary>
+    /// Fast O(n) scan: returns true only if the SQL contains INSERT or UPDATE as a word.
+    /// Avoids allocations — does not use Regex or string.Contains with OrdinalIgnoreCase split.
+    /// </summary>
+    private static bool ContainsWriteKeyword(string sql)
+    {
+        // We scan for 'I'/'i' (INSERT) and 'U'/'u' (UPDATE) and verify the full keyword.
+        var span = sql.AsSpan();
+        for (int i = 0; i < span.Length; i++)
+        {
+            char c = span[i];
+            if (c is 'I' or 'i')
+            {
+                if (MatchKeyword(span, i, "INSERT")) return true;
+            }
+            else if (c is 'U' or 'u')
+            {
+                if (MatchKeyword(span, i, "UPDATE")) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool MatchKeyword(ReadOnlySpan<char> sql, int pos, string keyword)
+    {
+        if (pos + keyword.Length > sql.Length) return false;
+        // Preceding char must be start-of-string or a non-identifier character
+        if (pos > 0 && IsIdentChar(sql[pos - 1])) return false;
+
+        for (int k = 0; k < keyword.Length; k++)
+        {
+            if (char.ToUpperInvariant(sql[pos + k]) != keyword[k]) return false;
+        }
+
+        // Following char must be end-of-string or a non-identifier character
+        int after = pos + keyword.Length;
+        if (after < sql.Length && IsIdentChar(sql[after])) return false;
+
+        return true;
+    }
+
+    private static bool IsIdentChar(char c)
+        => char.IsLetterOrDigit(c) || c == '_';
 }

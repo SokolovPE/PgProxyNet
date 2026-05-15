@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Net.Sockets;
+using System.Threading.Channels;
 using PgProxyNet.Cache;
 using PgProxyNet.Protocol;
 using PgProxyNet.Sql;
@@ -10,12 +11,12 @@ namespace PgProxyNet.Proxy;
 
 /// <summary>
 /// Handles a single client↔upstream PostgreSQL session.
-/// 
-/// Design goals:
-///  • Zero-copy path for backend→client traffic (pure pipe relay, no inspection needed).
-///  • Client→backend traffic is inspected on-the-fly using System.IO.Pipelines; the raw
-///    bytes are forwarded immediately — the SQL extraction runs concurrently in a
-///    fire-and-forget fashion so the proxy pipeline is never stalled.
+///
+/// Performance design:
+///  • Backend→client: pure raw byte relay — no inspection, no copies beyond the socket buffer.
+///  • Client→backend: bytes forwarded to upstream immediately via Pipelines.
+///    SQL strings extracted from the wire are enqueued into a bounded Channel and processed
+///    by a dedicated background consumer — the hot relay loop is never stalled by parsing.
 /// </summary>
 public sealed class ProxySession
 {
@@ -25,8 +26,15 @@ public sealed class ProxySession
     private readonly RedisCacheWriter _cacheWriter;
     private readonly ILogger<ProxySession> _logger;
 
-    // Shared 64 KB buffer pool for the raw relay path
     private const int RelayBufferSize = 64 * 1024;
+
+    // Bounded channel: if the consumer falls behind, Drop oldest rather than blocking the relay.
+    private static readonly BoundedChannelOptions ChannelOpts = new(capacity: 512)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest,
+        SingleReader = true,
+        SingleWriter = true,
+    };
 
     public ProxySession(
         TcpClient client,
@@ -42,7 +50,6 @@ public sealed class ProxySession
         _logger = logger;
     }
 
-    /// <summary>Runs the full duplex proxy until either side disconnects.</summary>
     public async Task RunAsync(CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -50,20 +57,20 @@ public sealed class ProxySession
         var clientStream = _client.GetStream();
         var upstreamStream = _upstream.GetStream();
 
-        // Client → Upstream: inspect + relay via Pipe
-        var clientToUpstream = RelayClientToUpstreamAsync(clientStream, upstreamStream, cts.Token);
+        // Channel carries SQL strings from the relay loop to the cache consumer.
+        var sqlChannel = Channel.CreateBounded<string>(ChannelOpts);
 
-        // Upstream → Client: pure byte relay, no inspection needed
+        var clientToUpstream = RelayClientToUpstreamAsync(clientStream, upstreamStream, sqlChannel.Writer, cts.Token);
         var upstreamToClient = RelayRawAsync(upstreamStream, clientStream, cts.Token);
+        var cacheConsumer = CacheConsumerAsync(sqlChannel.Reader, cts.Token);
 
         try
         {
-            // When either direction ends, cancel the other
             await Task.WhenAny(clientToUpstream, upstreamToClient).ConfigureAwait(false);
             await cts.CancelAsync().ConfigureAwait(false);
-            await Task.WhenAll(clientToUpstream, upstreamToClient).ConfigureAwait(false);
+            await Task.WhenAll(clientToUpstream, upstreamToClient, cacheConsumer).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { /* expected on graceful teardown */ }
+        catch (OperationCanceledException) { }
         catch (Exception ex) when (IsConnectionReset(ex))
         {
             _logger.LogDebug("Connection reset: {Msg}", ex.Message);
@@ -75,24 +82,23 @@ public sealed class ProxySession
         }
     }
 
-    // ─── Client → Upstream with SQL inspection ───────────────────────────────
+    // ─── Client → Upstream ───────────────────────────────────────────────────
 
     private async Task RelayClientToUpstreamAsync(
         NetworkStream clientStream,
         NetworkStream upstreamStream,
+        ChannelWriter<string> sqlWriter,
         CancellationToken ct)
     {
-        // Use a Pipe as a zero-copy staging area so we can inspect bytes
-        // while simultaneously forwarding them.
         var pipe = new Pipe(new PipeOptions(minimumSegmentSize: RelayBufferSize));
 
         var fill = FillPipeFromStreamAsync(clientStream, pipe.Writer, ct);
-        var drain = DrainPipeToStreamAsync(pipe.Reader, upstreamStream, ct);
+        var drain = DrainPipeToStreamAsync(pipe.Reader, upstreamStream, sqlWriter, ct);
 
         await Task.WhenAll(fill, drain).ConfigureAwait(false);
+        sqlWriter.TryComplete();
     }
 
-    /// <summary>Reads bytes from the stream and writes into the pipe writer.</summary>
     private static async Task FillPipeFromStreamAsync(
         NetworkStream source,
         PipeWriter writer,
@@ -102,7 +108,7 @@ public sealed class ProxySession
         {
             var memory = writer.GetMemory(RelayBufferSize);
             int read = await source.ReadAsync(memory, ct).ConfigureAwait(false);
-            if (read == 0) break; // EOF
+            if (read == 0) break;
 
             writer.Advance(read);
             var flush = await writer.FlushAsync(ct).ConfigureAwait(false);
@@ -111,12 +117,10 @@ public sealed class ProxySession
         await writer.CompleteAsync().ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Reads from the pipe reader, inspects for SQL, and writes to the upstream stream.
-    /// </summary>
     private async Task DrainPipeToStreamAsync(
         PipeReader reader,
         NetworkStream dest,
+        ChannelWriter<string> sqlWriter,
         CancellationToken ct)
     {
         while (true)
@@ -126,44 +130,47 @@ public sealed class ProxySession
 
             if (!buffer.IsEmpty)
             {
-                // SQL inspection is cheap — fire-and-forget, never blocks the pipe
-                InspectAndCache(buffer);
+                // Extract SQL strings from the wire protocol — this is just byte scanning,
+                // no parsing. Then forward bytes immediately, enqueue SQL strings for
+                // async processing. Neither operation blocks on each other.
+                var sqlStatements = PgMessageReader.ExtractSqlStatements(buffer);
 
-                // Forward the raw bytes to upstream immediately
+                // Forward bytes first — upstream gets the data with zero added latency.
                 foreach (var segment in buffer)
                     await dest.WriteAsync(segment, ct).ConfigureAwait(false);
-
-                // Flush only once per read batch
                 await dest.FlushAsync(ct).ConfigureAwait(false);
+
+                // Enqueue SQL for background parsing — non-blocking (DropOldest if full).
+                foreach (var sql in sqlStatements)
+                    sqlWriter.TryWrite(sql);
             }
 
             reader.AdvanceTo(buffer.End);
-
             if (result.IsCompleted) break;
         }
         await reader.CompleteAsync().ConfigureAwait(false);
     }
 
-    /// <summary>Inspects a buffer for INSERT/UPDATE SQL and schedules cache writes.</summary>
-    private void InspectAndCache(ReadOnlySequence<byte> buffer)
+    // ─── Cache consumer (runs on its own task, never touches the relay path) ─
+
+    private async Task CacheConsumerAsync(ChannelReader<string> sqlReader, CancellationToken ct)
     {
-        try
+        await foreach (var sql in sqlReader.ReadAllAsync(ct).ConfigureAwait(false))
         {
-            foreach (var sql in PgMessageReader.ExtractSqlStatements(buffer))
+            try
             {
                 var ops = _sqlAnalyzer.ExtractWriteOperations(sql);
                 foreach (var op in ops)
                     _cacheWriter.ScheduleWrite(op);
             }
-        }
-        catch (Exception ex)
-        {
-            // Inspection must never crash the proxy pipeline
-            _logger.LogDebug(ex, "SQL inspection error (non-fatal)");
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "SQL cache analysis error (non-fatal)");
+            }
         }
     }
 
-    // ─── Pure byte relay (backend → client) ─────────────────────────────────
+    // ─── Backend → Client (pure relay) ───────────────────────────────────────
 
     private static async Task RelayRawAsync(
         NetworkStream source,
